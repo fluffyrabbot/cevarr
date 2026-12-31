@@ -50,6 +50,7 @@ export interface WebPushDeliveryDeps {
 export interface WebPushSendSummary {
   readonly sent: number;
   readonly failed: number;
+  readonly removed: number;
   readonly lastReason: string | null;
 }
 
@@ -220,16 +221,16 @@ export async function sendMemberPush(
 ): Promise<WebPushSendSummary> {
   const { db, settings, logger, webPush } = deps;
   if (!isWebPushEnabled(settings) || !isActiveMember(db, userId)) {
-    return { sent: 0, failed: 0, lastReason: null };
+    return { sent: 0, failed: 0, removed: 0, lastReason: null };
   }
   const devices = createWebPushDeviceRepository(db);
   const subscriptions = devices.listDevicesForUser(userId);
   if (subscriptions.length === 0) {
-    return { sent: 0, failed: 0, lastReason: null };
+    return { sent: 0, failed: 0, removed: 0, lastReason: null };
   }
   const subject = parseVapidSubject(settings.get(WEB_PUSH_SUBJECT) ?? "");
   if (subject === null) {
-    return { sent: 0, failed: 0, lastReason: null };
+    return { sent: 0, failed: 0, removed: 0, lastReason: null };
   }
   try {
     const keys = await loadOrCreateVapidKeys(settings);
@@ -247,28 +248,44 @@ export async function sendMemberPush(
         });
         if (result.ok) {
           devices.markDeviceUsed(device.id);
+        } else if (result.gone) {
+          devices.deleteDevice(device.id);
         }
         return result;
       }),
     );
     let sent = 0;
     let failed = 0;
+    let removed = 0;
     let lastReason: string | null = null;
     for (const result of results) {
       if (result.ok) {
         sent += 1;
       } else {
         failed += 1;
-        lastReason = result.reason;
+        if (result.gone) {
+          removed += 1;
+          lastReason ??= result.reason;
+        } else {
+          lastReason = result.reason;
+        }
       }
     }
-    if (failed > 0 && lastReason !== null) {
-      logger.warn("browser push not sent", { failed, reason: lastReason });
+    if (removed > 0) {
+      logger.info("expired browser push devices removed", { removed });
     }
-    return { sent, failed, lastReason };
+    if (failed > removed && lastReason !== null) {
+      logger.warn("browser push not sent", { failed: failed - removed, reason: lastReason });
+    }
+    return { sent, failed, removed, lastReason };
   } catch {
     logger.error("sending a browser push failed", {});
-    return { sent: 0, failed: subscriptions.length, lastReason: "Could not send browser notifications right now." };
+    return {
+      sent: 0,
+      failed: subscriptions.length,
+      removed: 0,
+      lastReason: "Could not send browser notifications right now.",
+    };
   }
 }
 

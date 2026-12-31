@@ -18,7 +18,7 @@ import {
 } from "../../core/web-push/keys";
 import { createWebPushDeviceRepository } from "../../core/web-push/repository";
 import { MAX_DEVICES_PER_USER, parseSubscriptionInput, sendMemberPush } from "../../core/web-push/service";
-import type { WebPushTransportOptions } from "../../core/web-push/service";
+import type { WebPushSendSummary, WebPushTransportOptions } from "../../core/web-push/service";
 import { redirectWithFlash } from "../flash";
 import type { FlashType } from "../flash";
 import { browserNotificationsCard } from "./member-notification-card";
@@ -181,6 +181,36 @@ async function removeDevice(deps: WebPushRoutesDeps, session: Session, request: 
   return reply(request, { ok: true, message: "Device removed." });
 }
 
+function removedPhrase(removed: number): string {
+  return removed === 1 ? "1 expired browser was removed." : `${String(removed)} expired browsers were removed.`;
+}
+
+function testOutcomeFlash(result: WebPushSendSummary): { readonly type: FlashType; readonly message: string } {
+  const otherFailed = result.failed - result.removed;
+  if (result.sent > 0 && result.failed === 0) {
+    return { type: "success", message: "Test notification sent." };
+  }
+  if (result.sent > 0) {
+    const parts = [`Test sent to ${String(result.sent)} ${result.sent === 1 ? "browser" : "browsers"}.`];
+    if (result.removed > 0) {
+      parts.push(removedPhrase(result.removed));
+    }
+    if (otherFailed > 0) {
+      parts.push(`${String(otherFailed)} failed.`);
+    }
+    return { type: "info", message: parts.join(" ") };
+  }
+  if (result.removed > 0 && otherFailed === 0) {
+    return {
+      type: "info",
+      message:
+        result.removed === 1 ? "That browser is no longer registered and was removed." : removedPhrase(result.removed),
+    };
+  }
+  const detail = result.removed > 0 ? `${removedPhrase(result.removed)} ` : "";
+  return { type: "error", message: `Not sent. ${detail}${result.lastReason ?? "Check this browser and try again."}` };
+}
+
 async function sendTest(deps: WebPushRoutesDeps, session: Session, lastTests: Map<string, number>): Promise<Response> {
   const { userId } = session;
   if (createWebPushDeviceRepository(deps.db).listDevicesForUser(userId).length === 0) {
@@ -195,12 +225,8 @@ async function sendTest(deps: WebPushRoutesDeps, session: Session, lastTests: Ma
     body: "Browser notifications from Cevarr arrive here.",
     url: "/requests",
   });
-  if (result.sent > 0) {
-    return result.failed > 0
-      ? backToAccount("info", `Test sent to ${String(result.sent)} device(s); ${String(result.failed)} failed.`)
-      : backToAccount("success", "Test notification sent.");
-  }
-  return backToAccount("error", `Not sent. ${result.lastReason ?? "Check this browser and try again."}`);
+  const outcome = testOutcomeFlash(result);
+  return backToAccount(outcome.type, outcome.message);
 }
 
 export function withWebPushRoutes(app: AnyElysia, deps: WebPushRoutesDeps): AnyElysia {

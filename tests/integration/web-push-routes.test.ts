@@ -5,8 +5,10 @@ import { addMember, listMembers, setMemberEnabled } from "../../src/core/auth/me
 import { fieldKey } from "../../src/core/notifications/settings";
 import { concatBytes, fromBase64Url, toBase64Url, toBytes } from "../../src/core/web-push/base64";
 import { p256PublicJwk, WEB_PUSH_PRIVATE_KEY, WEB_PUSH_PUBLIC_KEY } from "../../src/core/web-push/keys";
+import { createLogger } from "../../src/core/logging";
 import { createWebPushDeviceRepository } from "../../src/core/web-push/repository";
-import { MAX_DEVICES_PER_USER } from "../../src/core/web-push/service";
+import { MAX_DEVICES_PER_USER, sendMemberPush } from "../../src/core/web-push/service";
+import { collectingSink } from "../fixtures/logs";
 import { bootLibraryApp, flashOf } from "../fixtures/library-app";
 import type { LibraryApp, Page } from "../fixtures/library-app";
 import { startReceiver } from "../fixtures/notifications";
@@ -124,6 +126,14 @@ async function decryptJsonPush(
   return JSON.parse(decoder.decode(padded.subarray(0, end))) as { title: string; body: string; url: string };
 }
 
+async function waitForLength(items: readonly unknown[], count: number): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (items.length < count && Date.now() < deadline) {
+    // eslint-disable-next-line eslint/no-await-in-loop -- polls in-memory fake push capture
+    await Bun.sleep(10);
+  }
+}
+
 async function boot(): Promise<Setup> {
   const captured: CapturedPush[] = [];
   const pushResponses: number[] = [];
@@ -164,11 +174,7 @@ async function boot(): Promise<Setup> {
     throw new Error("missing members");
   }
   const waitForPushes = async (count: number): Promise<CapturedPush[]> => {
-    const deadline = Date.now() + 2000;
-    while (captured.length < count && Date.now() < deadline) {
-      // eslint-disable-next-line eslint/no-await-in-loop -- polls in-memory fake push capture
-      await Bun.sleep(10);
-    }
+    await waitForLength(captured, count);
     return captured;
   };
   return { app, sam, kim, captured, pushResponses, waitForPushes };
@@ -443,8 +449,15 @@ describe("member subscriptions, IDOR defense, and test push", () => {
   });
 });
 
+function requestUrl(input: string | URL | Request): string {
+  if (typeof input === "string") {
+    return input;
+  }
+  return input instanceof URL ? input.href : input.url;
+}
+
 describe("member delivery for ready and refused requests", () => {
-  test("delivers ready and refused notifications to Web Push (and ntfy for refusals) and keeps 410 device for step 3", async () => {
+  test("delivers ready and refused notifications to Web Push (and ntfy for refusals) and removes 410 devices", async () => {
     const { app, sam, kim, captured, pushResponses, waitForPushes } = await boot();
     const receiver = startReceiver();
     receivers.push(receiver);
@@ -512,11 +525,11 @@ describe("member delivery for ready and refused requests", () => {
       tags: ["raising_hand"],
     });
 
-    // Step 2 keeps 410 devices intact (Step 3 handles pruning).
+    // Gone (410) device is removed automatically on test push with honest feedback.
     pushResponses.push(410);
     const failedTest = await sam.post("/account/push/test", []);
-    expect(flashOf(failedTest)).toContain("Not sent. The push subscription is no longer valid.");
-    expect(createWebPushDeviceRepository(app.db).listDevicesForUser(sam.id)).toHaveLength(1);
+    expect(flashOf(failedTest)).toContain("That browser is no longer registered and was removed.");
+    expect(createWebPushDeviceRepository(app.db).listDevicesForUser(sam.id)).toEqual([]);
 
     // Disabled member receives nothing.
     setMemberEnabled(app.db, kim.id, false);
@@ -536,5 +549,302 @@ describe("member delivery for ready and refused requests", () => {
     });
     await Bun.sleep(40);
     expect(captured).toHaveLength(3);
+  });
+
+  test("removes only 404/410 devices on sendMemberPush and test route while keeping transient failures", async () => {
+    const { app, sam } = await boot();
+    await enableWebPush(app);
+    const devices = createWebPushDeviceRepository(app.db);
+    const [subA, subB, subC, subD] = await Promise.all([
+      generateTestSubscription("https://push.example.net/healthy"),
+      generateTestSubscription("https://push.example.net/gone-404"),
+      generateTestSubscription("https://push.example.net/gone-410"),
+      generateTestSubscription("https://push.example.net/transient-429"),
+    ]);
+    const register = async (label: string, sub: TestSubscription): Promise<Response> =>
+      sam.post("/account/push", [
+        ["endpoint", sub.endpoint],
+        ["p256dh", sub.p256dh],
+        ["auth", sub.auth],
+        ["label", label],
+      ]);
+    await Promise.all([
+      register("Healthy", subA),
+      register("Gone404", subB),
+      register("Gone410", subC),
+      register("Retry429", subD),
+    ]);
+    const statusByUrl = new Map<string, number>([
+      [subA.endpoint, 201],
+      [subB.endpoint, 404],
+      [subC.endpoint, 201],
+      [subD.endpoint, 429],
+    ]);
+    const logs: string[] = [];
+    const logger = createLogger({ level: "info", sink: collectingSink(logs) });
+    const privateKey = app.settings.getSecret(WEB_PUSH_PRIVATE_KEY) ?? "";
+
+    const firstSummary = await sendMemberPush(
+      {
+        db: app.db,
+        settings: app.settings,
+        logger,
+        webPush: {
+          resolveHost: PUBLIC_DNS,
+          fetch: async (input) => new Response(null, { status: statusByUrl.get(requestUrl(input)) ?? 201 }),
+        },
+      },
+      sam.id,
+      { title: "Dune is ready", body: "You asked for it.", url: "/requests" },
+    );
+    expect(firstSummary).toEqual({
+      sent: 2,
+      failed: 2,
+      removed: 1,
+      lastReason: "Push service answered with HTTP 429.",
+    });
+    expect(devices.findDeviceByEndpoint(subA.endpoint)?.lastUsedAt).not.toBeNull();
+    expect(devices.findDeviceByEndpoint(subB.endpoint)).toBeNull();
+    expect(devices.findDeviceByEndpoint(subC.endpoint)).not.toBeNull();
+    expect(devices.findDeviceByEndpoint(subD.endpoint)).not.toBeNull();
+    const joinedLogs = logs.join("\n");
+    expect(joinedLogs).toContain("expired browser push devices removed");
+    expect(joinedLogs).not.toContain(subB.endpoint);
+    expect(joinedLogs).not.toContain(privateKey);
+
+    const transientResults = await Promise.all(
+      [408, 429, 503, 400, 302].map(async (status) =>
+        sendMemberPush(
+          {
+            db: app.db,
+            settings: app.settings,
+            logger,
+            webPush: {
+              resolveHost: PUBLIC_DNS,
+              fetch: async () => new Response(null, { status }),
+            },
+          },
+          sam.id,
+          { title: "Still here", body: "Transient", url: "/requests" },
+        ),
+      ),
+    );
+    expect(transientResults.every((res) => res.removed === 0)).toBe(true);
+    expect(devices.findDeviceByEndpoint(subD.endpoint)).not.toBeNull();
+
+    const netFailure = await sendMemberPush(
+      {
+        db: app.db,
+        settings: app.settings,
+        logger,
+        webPush: {
+          resolveHost: PUBLIC_DNS,
+          fetch: async () => {
+            throw new Error(`boom ${subD.endpoint}`);
+          },
+        },
+      },
+      sam.id,
+      { title: "Still here", body: "Network", url: "/requests" },
+    );
+    expect(netFailure.removed).toBe(0);
+    expect(devices.findDeviceByEndpoint(subD.endpoint)).not.toBeNull();
+
+    // Mixed test route: 1 sent + 1 removed (404) + 1 transient failed (503).
+    const subF = await generateTestSubscription("https://push.example.net/route-404");
+    const routeApp = await bootLibraryApp({
+      metadata: tmdb(),
+      publicDir: PUBLIC_DIR,
+      webPush: {
+        resolveHost: PUBLIC_DNS,
+        fetch: async (input) => {
+          const url = requestUrl(input);
+          if (url === subF.endpoint) {
+            return new Response(null, { status: 404 });
+          }
+          if (url === subD.endpoint) {
+            return new Response(null, { status: 503 });
+          }
+          return new Response(null, { status: 201 });
+        },
+      },
+    });
+    apps.push(routeApp);
+    const routeAuth = createAuthService();
+    await routeAuth.createAdmin(routeApp.db, "admin", "correct-horse");
+    await addMember(routeApp.db, "sam", "first-secret");
+    const [routeMember] = listMembers(routeApp.db);
+    if (routeMember === undefined) {
+      throw new Error("missing member");
+    }
+    const routeHeaders = { cookie: `cevarr_session=${routeAuth.createSession(routeApp.db, routeMember.id).sessionId}` };
+    await enableWebPush(routeApp);
+    const registerRoute = async (label: string, sub: TestSubscription): Promise<Response> =>
+      routeApp.post(
+        "/account/push",
+        [
+          ["endpoint", sub.endpoint],
+          ["p256dh", sub.p256dh],
+          ["auth", sub.auth],
+          ["label", label],
+        ],
+        routeHeaders,
+      );
+    await Promise.all([
+      registerRoute("Healthy", subA),
+      registerRoute("Gone404", subF),
+      registerRoute("Retry503", subD),
+    ]);
+    const routeTest = await routeApp.post("/account/push/test", [], routeHeaders);
+    expect(flashOf(routeTest)).toContain("Test sent to 1 browser. 1 expired browser was removed. 1 failed.");
+    const routeDevices = createWebPushDeviceRepository(routeApp.db);
+    expect(routeDevices.findDeviceByEndpoint(subA.endpoint)).not.toBeNull();
+    expect(routeDevices.findDeviceByEndpoint(subF.endpoint)).toBeNull();
+    expect(routeDevices.findDeviceByEndpoint(subD.endpoint)).not.toBeNull();
+  });
+
+  test("removes 404 device on import.finished ready event and 410 device on refused request", async () => {
+    const [goneOnReady, goneOnRefuse, healthy] = await Promise.all([
+      generateTestSubscription("https://push.example.net/gone-ready"),
+      generateTestSubscription("https://push.example.net/gone-refuse"),
+      generateTestSubscription("https://push.example.net/stay-healthy"),
+    ]);
+    const seen: string[] = [];
+    const customApp = await bootLibraryApp({
+      metadata: tmdb(),
+      publicDir: PUBLIC_DIR,
+      webPush: {
+        resolveHost: PUBLIC_DNS,
+        fetch: async (input) => {
+          const url = requestUrl(input);
+          seen.push(url);
+          if (url === goneOnReady.endpoint) {
+            return new Response(null, { status: 404 });
+          }
+          if (url === goneOnRefuse.endpoint) {
+            return new Response(null, { status: 410 });
+          }
+          return new Response(null, { status: 201 });
+        },
+      },
+    });
+    apps.push(customApp);
+    const customAuth = createAuthService();
+    await customAuth.createAdmin(customApp.db, "admin", "correct-horse");
+    await addMember(customApp.db, "sam", "first-secret");
+    const [sam] = listMembers(customApp.db);
+    if (sam === undefined) {
+      throw new Error("missing member");
+    }
+    const samHeaders = { cookie: `cevarr_session=${customAuth.createSession(customApp.db, sam.id).sessionId}` };
+    await enableWebPush(customApp);
+    const devices = createWebPushDeviceRepository(customApp.db);
+    const registerCustom = async (label: string, sub: TestSubscription): Promise<Response> =>
+      customApp.post(
+        "/account/push",
+        [
+          ["endpoint", sub.endpoint],
+          ["p256dh", sub.p256dh],
+          ["auth", sub.auth],
+          ["label", label],
+        ],
+        samHeaders,
+      );
+    await Promise.all([registerCustom("Healthy", healthy), registerCustom("GoneReady", goneOnReady)]);
+
+    await customApp.post(
+      "/requests",
+      [
+        ["library", "movies"],
+        ["providerId", "12"],
+      ],
+      samHeaders,
+    );
+    const itemId = customApp.addMovie("Alien Two");
+    setNumber(customApp, itemId, "12");
+    customApp.addFile(itemId, "12.mkv");
+    customApp.publish("import.finished", { itemId, mediaFileIds: [], removedPaths: [], sourcePath: "", sources: [] });
+    await waitForLength(seen, 2);
+    await Bun.sleep(20);
+    expect(devices.findDeviceByEndpoint(goneOnReady.endpoint)).toBeNull();
+    expect(devices.findDeviceByEndpoint(healthy.endpoint)?.lastUsedAt).not.toBeNull();
+
+    await customApp.post(
+      "/account/push",
+      [
+        ["endpoint", goneOnRefuse.endpoint],
+        ["p256dh", goneOnRefuse.p256dh],
+        ["auth", goneOnRefuse.auth],
+        ["label", "GoneRefuse"],
+      ],
+      samHeaders,
+    );
+    await customApp.post(
+      "/requests",
+      [
+        ["library", "movies"],
+        ["providerId", "13"],
+      ],
+      samHeaders,
+    );
+    const requestRow = customApp.db
+      .query<{ id: number }, [string]>("SELECT id FROM requests WHERE provider_id = ?")
+      .get("13");
+    await customApp.post(`/requests/${String(requestRow?.id)}/refuse`, [["reason", "Already owned"]]);
+    await waitForLength(seen, 4);
+    await Bun.sleep(20);
+    expect(devices.findDeviceByEndpoint(goneOnRefuse.endpoint)).toBeNull();
+    expect(devices.findDeviceByEndpoint(healthy.endpoint)).not.toBeNull();
+  });
+
+  test("keeps non-gone failure reason when a gone 410 follows a 503 in the same batch", async () => {
+    const [retry503, gone410] = await Promise.all([
+      generateTestSubscription("https://push.example.net/first-503"),
+      generateTestSubscription("https://push.example.net/second-410"),
+    ]);
+    const mixedApp = await bootLibraryApp({
+      metadata: tmdb(),
+      publicDir: PUBLIC_DIR,
+      webPush: {
+        resolveHost: PUBLIC_DNS,
+        fetch: async (input) => new Response(null, { status: requestUrl(input) === retry503.endpoint ? 503 : 410 }),
+      },
+    });
+    apps.push(mixedApp);
+    const mixedAuth = createAuthService();
+    await mixedAuth.createAdmin(mixedApp.db, "admin", "correct-horse");
+    await addMember(mixedApp.db, "sam", "first-secret");
+    const [sam] = listMembers(mixedApp.db);
+    if (sam === undefined) {
+      throw new Error("missing member");
+    }
+    const samHeaders = { cookie: `cevarr_session=${mixedAuth.createSession(mixedApp.db, sam.id).sessionId}` };
+    await enableWebPush(mixedApp);
+    const devices = createWebPushDeviceRepository(mixedApp.db);
+    await mixedApp.post(
+      "/account/push",
+      [
+        ["endpoint", retry503.endpoint],
+        ["p256dh", retry503.p256dh],
+        ["auth", retry503.auth],
+        ["label", "First503"],
+      ],
+      samHeaders,
+    );
+    await mixedApp.post(
+      "/account/push",
+      [
+        ["endpoint", gone410.endpoint],
+        ["p256dh", gone410.p256dh],
+        ["auth", gone410.auth],
+        ["label", "Second410"],
+      ],
+      samHeaders,
+    );
+
+    const flash = flashOf(await mixedApp.post("/account/push/test", [], samHeaders));
+    expect(flash).toContain("Not sent. 1 expired browser was removed. Push service answered with HTTP 503.");
+    expect(devices.findDeviceByEndpoint(retry503.endpoint)).not.toBeNull();
+    expect(devices.findDeviceByEndpoint(gone410.endpoint)).toBeNull();
   });
 });
