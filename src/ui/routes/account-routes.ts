@@ -13,6 +13,7 @@ import { redirectWithFlash } from "../flash";
 import { memberPage } from "../member-layout";
 import { accountSettings } from "./account-settings";
 import { phoneMessages } from "./member-notification-routes";
+import { browserNotifications } from "./web-push-routes";
 import { formValue, page } from "./responses";
 import { settingsPage } from "./settings";
 import type { SettingsRoutesDeps } from "./settings-routes";
@@ -22,7 +23,7 @@ const MEMBER_ACCOUNT = { title: "Your account", active: "/account" } as const;
 
 function memberAccount(deps: SettingsRoutesDeps, { userId }: Session, rejection?: Rejection): Response {
   const signsInWithJellyfin = (findMember(deps.db, userId)?.jellyfinId ?? null) !== null;
-  const body = `${accountSettings(rejection?.error, signsInWithJellyfin)}${phoneMessages(deps, userId)}`;
+  const body = `${accountSettings(rejection?.error, signsInWithJellyfin)}${phoneMessages(deps, userId)}${browserNotifications(deps, userId)}`;
   return memberPage(body, { ...MEMBER_ACCOUNT, settings: deps.settings, status: rejection?.status });
 }
 

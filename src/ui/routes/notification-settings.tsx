@@ -11,6 +11,7 @@ import {
 import { NOTIFICATION_EVENTS } from "../../core/notifications/types";
 import type { ChannelField, NotificationAdapter } from "../../core/notifications/types";
 import type { SettingsService } from "../../core/settings";
+import { isWebPushEnabled, WEB_PUSH_ENABLED, WEB_PUSH_SUBJECT } from "../../core/web-push/keys";
 import { asString, badge, escapeHtml } from "../html";
 
 function fieldRow(channelId: string, field: ChannelField, settings: SettingsService): string {
@@ -123,9 +124,71 @@ function channelCard(adapter: NotificationAdapter, settings: SettingsService, er
   );
 }
 
+function browserNotificationsSettingsCard(settings: SettingsService): string {
+  const on = isWebPushEnabled(settings);
+  const enabledChecked = settings.get(WEB_PUSH_ENABLED) === "true";
+  const subject = settings.get(WEB_PUSH_SUBJECT) ?? "";
+  return asString(
+    <article class="card mt-4" id="web-push">
+      <div class="section-head">
+        <h2 class="card__title">Browser notifications</h2>
+        {on ? badge("available", "on") : badge("skipped", "off")}
+      </div>
+      <p>
+        Browser notifications for members, beside ntfy. Needs HTTPS (on an iPhone, add Cevarr to the Home Screen first).
+      </p>
+      {on ? (
+        <div class="flex gap-2 flex-wrap mt-4">
+          <form
+            method="post"
+            action="/settings/notifications/web-push/remove"
+            data-confirm="Turn off browser notifications for all members?"
+          >
+            <button type="submit" class="button button--small button--danger-ghost">
+              Turn off
+            </button>
+          </form>
+        </div>
+      ) : undefined}
+      <details class="settings-add mt-4">
+        <summary class="button settings-add__toggle">{on ? "Change" : "Set up Browser notifications"}</summary>
+        <form method="post" action="/settings/notifications/web-push" class="form mt-4">
+          <label class="checkbox" for="web-push-enabled">
+            <input id="web-push-enabled" name="enabled" type="checkbox" checked={enabledChecked ? true : undefined} />
+            <span>Enable browser notifications for members</span>
+          </label>
+          <div class="form__field">
+            <label class="form__label" for="web-push-subject">
+              Contact address
+            </label>
+            <input
+              id="web-push-subject"
+              name="subject"
+              type="text"
+              class="form__control"
+              value={escapeHtml(subject)}
+              placeholder="mailto:admin@example.com"
+              autocomplete="off"
+              aria-describedby="web-push-subject-hint"
+            />
+            <p class="form__hint" id="web-push-subject-hint">
+              A mailto: email or https:// address push services can use to contact you.
+            </p>
+          </div>
+          <div class="form__actions">
+            <button type="submit" class="button button--primary">
+              Save
+            </button>
+          </div>
+        </form>
+      </details>
+    </article>,
+  );
+}
+
 /** The channels messages can go to; each is off until it has an address. */
 export function notificationSettings(settings: SettingsService, notifier?: Pick<Notifier, "errorOf">): string {
-  return NOTIFICATION_CHANNELS.map((adapter) =>
+  return `${NOTIFICATION_CHANNELS.map((adapter) =>
     channelCard(adapter, settings, notifier?.errorOf(adapter.id) ?? null),
-  ).join("");
+  ).join("")}${browserNotificationsSettingsCard(settings)}`;
 }

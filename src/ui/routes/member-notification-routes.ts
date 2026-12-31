@@ -14,7 +14,7 @@ import { formValue } from "./responses";
 type Deps = NotificationRoutesDeps & { readonly db: Database };
 
 /** A member could otherwise have Cevarr flood the server, which then refuses everyone's messages. */
-const TEST_EVERY_MS = 30_000;
+export const TEST_EVERY_MS = 30_000;
 
 function back(type: FlashType, message: string): Response {
   return redirectWithFlash("/account", { type, message });

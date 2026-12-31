@@ -3,6 +3,8 @@ import type { EventBus } from "../events";
 import type { Logger } from "../logging";
 import type { Requests } from "../requests/requests";
 import type { SettingsService } from "../settings";
+import { notifyMemberPush } from "../web-push/service";
+import type { WebPushTransportOptions } from "../web-push/service";
 import { dated } from "./messages";
 import type { Notifier, Recipient } from "./notifier";
 import { ntfy } from "./ntfy";
@@ -47,6 +49,37 @@ export function memberRecipient(db: Readonly<Database>, settings: SettingsServic
   };
 }
 
+/** Tells a member on ntfy (if configured) and Web Push (if enabled) when a request is refused. */
+export function notifyMemberRequestRefused(
+  options: {
+    readonly db: Database;
+    readonly settings: SettingsService;
+    readonly logger: Logger;
+    readonly notifier?: Pick<Notifier, "tellOne">;
+    readonly webPush?: WebPushTransportOptions;
+  },
+  request: { readonly userId: string; readonly title: string; readonly year: number | null },
+  reason: string,
+): void {
+  const { db, settings, logger, notifier, webPush } = options;
+  const message = {
+    event: "request",
+    title: `${dated(request.title, request.year)} was refused`,
+    message: reason === "" ? "Check your requests list." : reason,
+  } as const;
+  if (notifier !== undefined) {
+    const recipient = memberRecipient(db, settings, request.userId);
+    if (recipient.values() !== null) {
+      notifier.tellOne(recipient, message, "requests were refused");
+    }
+  }
+  notifyMemberPush({ db, settings, logger, webPush }, request.userId, {
+    title: message.title,
+    body: message.message,
+    url: "/requests",
+  });
+}
+
 /** Tells members when a title they asked for is complete. */
 export function connectMemberNotifications(options: {
   readonly db: Database;
@@ -55,8 +88,9 @@ export function connectMemberNotifications(options: {
   readonly bus: Pick<EventBus, "subscribe">;
   readonly requests: Pick<Requests, "arrived">;
   readonly notifier: Pick<Notifier, "tellOne">;
+  readonly webPush?: WebPushTransportOptions;
 }): void {
-  const { db, settings, logger, bus, requests, notifier } = options;
+  const { db, settings, logger, bus, requests, notifier, webPush } = options;
   bus.subscribe({
     event: "import.finished",
     handler: ({ itemId }) => {
@@ -71,6 +105,11 @@ export function connectMemberNotifications(options: {
           if (recipient.values() !== null) {
             notifier.tellOne(recipient, message, "titles are ready");
           }
+          notifyMemberPush({ db, settings, logger, webPush }, userId, {
+            title: message.title,
+            body: message.message,
+            url: "/requests",
+          });
         }
       } catch (error) {
         logger.error("telling a member failed", { itemId, error });

@@ -9,6 +9,7 @@ import { redirectTo } from "../../core/errors";
 import { isLibraryModule } from "../../core/libraries";
 import type { LibraryModule } from "../../core/libraries";
 import type { Logger } from "../../core/logging";
+import { notifyMemberRequestRefused } from "../../core/notifications/members";
 import { createApproval } from "../../core/requests/approval";
 import type { Approval, Picked } from "../../core/requests/approval";
 import { createRequests } from "../../core/requests/requests";
@@ -30,6 +31,8 @@ export interface RequestRoutesDeps {
   readonly settings: SettingsService;
   readonly requestSources?: RequestSources;
   readonly publish?: PublishEvent;
+  readonly notifier?: Parameters<typeof notifyMemberRequestRefused>[0]["notifier"];
+  readonly webPush?: Parameters<typeof notifyMemberRequestRefused>[0]["webPush"];
 }
 
 const MAX_RESULTS = 30;
@@ -186,7 +189,10 @@ interface AdminActions {
   readonly refuse: (id: number, reason: string) => Response;
 }
 
-function adminActions({ settings, logger }: RequestRoutesDeps, { requests, approval }: RequestTools): AdminActions {
+function adminActions(
+  { db, settings, logger, notifier, webPush }: RequestRoutesDeps,
+  { requests, approval }: RequestTools,
+): AdminActions {
   const find = (id: number): OpenRequest | undefined => requests.waiting().find((entry) => entry.id === id);
   return {
     list: () =>
@@ -213,8 +219,10 @@ function adminActions({ settings, logger }: RequestRoutesDeps, { requests, appro
       if (request === undefined) {
         return gone();
       }
-      requests.decide(id, reason.trim().slice(0, MAX_REASON_LENGTH));
+      const trimmedReason = reason.trim().slice(0, MAX_REASON_LENGTH);
+      requests.decide(id, trimmedReason);
       logger.info("request refused", { library: request.library, title: request.title });
+      notifyMemberRequestRefused({ db, settings, logger, notifier, webPush }, request, trimmedReason);
       return back("success", `${request.title} is refused. ${request.member} sees it on the own list.`);
     },
   };

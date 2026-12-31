@@ -471,6 +471,7 @@ export function createCevarrApp(deps: CreateCevarrAppDeps): CevarrApp {
       backups: createBackups({ db, config }),
       restore: createRestore({ db, config, moduleIds }),
       notifier,
+      publicDir,
       mediaServers: mediaServers.list,
       dataDir: config.dataDir,
       jobs: {

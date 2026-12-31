@@ -24,6 +24,8 @@ import { withMemberRoutes } from "./routes/member-routes";
 import { withMemberNotificationRoutes } from "./routes/member-notification-routes";
 import { withNotificationRoutes } from "./routes/notification-routes";
 import type { NotificationRoutesDeps } from "./routes/notification-routes";
+import { withWebPushRoutes } from "./routes/web-push-routes";
+import type { WebPushTransportOptions } from "../core/web-push/service";
 import { withRequestRoutes } from "./routes/request-routes";
 import type { RequestRoutesDeps } from "./routes/request-routes";
 import { calendarControls, monthView, weekRange, weekView } from "./routes/calendar";
@@ -64,7 +66,9 @@ export interface ShellRoutesDeps {
   readonly dataDir?: string;
   readonly backups?: Backups;
   readonly restore?: Restore;
-  readonly notifier?: NotificationRoutesDeps["notifier"];
+  readonly notifier?: NotificationRoutesDeps["notifier"] & RequestRoutesDeps["notifier"];
+  readonly publicDir?: string;
+  readonly webPush?: WebPushTransportOptions;
   /** What searching from the wanted page needs; without it the page offers no bulk search. */
   readonly search?: SearchAndGrabDeps;
   /** Fetches the details of what a scan adds. */
@@ -177,7 +181,10 @@ export function withShellRoutes(app: Elysia, deps: ShellRoutesDeps): AnyElysia {
   const withSettings = withCustomFormatRoutes(withSettingsRoutes(withSearch, deps), deps);
   const withAccess = withApiRoutes(withAccessRoutes(withSettings, deps), deps);
   const withAccounts = withJellyfinMemberRoutes(withMemberRoutes(withAccountRoutes(withAccess, deps), deps), deps);
-  const withPhone = withMemberNotificationRoutes(withNotificationRoutes(withAccounts, deps), deps);
+  const withPhone = withWebPushRoutes(
+    withMemberNotificationRoutes(withNotificationRoutes(withAccounts, deps), deps),
+    deps,
+  );
   const withRequests = withRequestRoutes(withPhone, deps);
   const withUndo = withRecycleRoutes(withUndoRoutes(withBackupRoutes(withRequests, deps), deps), deps);
   return withWantedRoutes(withImportRoutes(withScanRoutes(withUndo, deps), deps), deps);

@@ -3,16 +3,18 @@ import { createSettingsService, runMigrations } from "../../src/core";
 import { NOTIFICATION_SETTINGS } from "../../src/core/notifications/settings";
 import { APP_SETTINGS } from "../../src/core/settings";
 import { concatBytes, fromBase64Url, toBase64Url, toBytes } from "../../src/core/web-push/base64";
-import { deriveWebPushKeys, encryptWebPush, RECORD_SIZE } from "../../src/core/web-push/encrypt";
+import { deriveWebPushKeys, encryptWebPush, RECORD_SIZE, SAFE_PAYLOAD_BYTES } from "../../src/core/web-push/encrypt";
 import {
   generateVapidKeys,
   importVapidPrivateKey,
   loadOrCreateVapidKeys,
   p256PublicJwk,
+  parseVapidSubject,
   WEB_PUSH_PRIVATE_KEY,
   WEB_PUSH_PUBLIC_KEY,
   WEB_PUSH_SETTINGS,
 } from "../../src/core/web-push/keys";
+import { cleanDeviceLabel, encodePushPayload } from "../../src/core/web-push/service";
 import { buildVapidHeader } from "../../src/core/web-push/vapid";
 import { createTestDatabase } from "../fixtures/database";
 import { loadCoreMigrations } from "../fixtures/migrations";
@@ -279,5 +281,54 @@ describe("VAPID key storage", () => {
     } finally {
       database.close();
     }
+  });
+  test("validates VAPID contact addresses", () => {
+    expect(parseVapidSubject(" mailto:admin@example.com ")).toBe("mailto:admin@example.com");
+    expect(parseVapidSubject("https://cevarr.example.com/contact")).toBe("https://cevarr.example.com/contact");
+    for (const invalid of [
+      "",
+      "http://cevarr.example.com",
+      "mailto:",
+      "mailto:not-an-email",
+      "https://user:pass@cevarr.example.com",
+      "ftp://cevarr.example.com",
+      "data:text/plain,hi",
+      "https://example.com/a b",
+    ]) {
+      expect(parseVapidSubject(invalid)).toBeNull();
+    }
+  });
+});
+
+describe("Web Push payload encoding and device labels", () => {
+  test("clips oversized Unicode payloads within 3900 bytes and 4096-byte wire bodies", async () => {
+    const subscription = { p256dh: RFC8291.uaPublic, auth: RFC8291.auth, privateKey: RFC8291.uaPrivate };
+    const encoded = encodePushPayload({
+      title: "Dune (2021) is ready",
+      body: "🎉Übung ".repeat(1200),
+      url: "//evil.example/phish",
+    });
+    expect(encoded.byteLength).toBeLessThanOrEqual(SAFE_PAYLOAD_BYTES);
+    const parsed = JSON.parse(decoder.decode(encoded)) as { title: string; body: string; url: string };
+    expect(parsed.title).toBe("Dune (2021) is ready");
+    expect(parsed.url).toBe("/requests");
+    expect(parsed.body).toEndWith("…");
+    const encrypted = await encryptWebPush({ payload: encoded, subscription });
+    expect(encrypted.body.byteLength).toBeLessThanOrEqual(4096);
+
+    const hugeTitle = encodePushPayload({ title: "A".repeat(5000), body: "ignored", url: "/requests?tab=1" });
+    expect(hugeTitle.byteLength).toBeLessThanOrEqual(SAFE_PAYLOAD_BYTES);
+    const parsedTitle = JSON.parse(decoder.decode(hugeTitle)) as { title: string; body: string; url: string };
+    expect(parsedTitle.body).toBe("");
+    expect(parsedTitle.url).toBe("/requests?tab=1");
+
+    const backslashUrl = encodePushPayload({ title: "Ready", body: "Done", url: String.raw`/\evil.example` });
+    expect((JSON.parse(decoder.decode(backslashUrl)) as { url: string }).url).toBe("/requests");
+  });
+
+  test("cleans and clips device labels", () => {
+    expect(cleanDeviceLabel("")).toBe("Browser");
+    expect(cleanDeviceLabel("  Safari\non\tiPhone  ")).toBe("Safari on iPhone");
+    expect(cleanDeviceLabel("x".repeat(100)).length).toBe(64);
   });
 });

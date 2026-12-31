@@ -247,7 +247,7 @@
       }
     },
     {
-      "files": ["public/js/**"],
+      "files": ["public/js/**", "public/sw.js"],
       "rules": {
         "import/unambiguous": "off",
         "unicorn/prefer-spread": "off",

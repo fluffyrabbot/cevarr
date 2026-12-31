@@ -9,6 +9,10 @@ const MEMBER_ROUTES: ReadonlySet<string> = new Set([
   "POST /account/logout",
   "POST /account/notifications",
   "POST /account/notifications/test",
+  "POST /account/push",
+  "POST /account/push/remove",
+  "POST /account/push/test",
+  "GET /sw.js",
   "POST /logout",
 ]);
 

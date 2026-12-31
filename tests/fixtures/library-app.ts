@@ -31,6 +31,7 @@ import { connectNotifications } from "../../src/core/notifications/messages";
 import { createNotifier } from "../../src/core/notifications/notifier";
 import type { Notifier } from "../../src/core/notifications/notifier";
 import { NOTIFICATION_SETTINGS } from "../../src/core/notifications/settings";
+import type { WebPushTransportOptions } from "../../src/core/web-push/service";
 import { createLibraryRepository } from "../../src/core/library/repository";
 import type { LibraryRepository } from "../../src/core/library/repository";
 import type { MetadataProvider } from "../../src/core/metadata/types";
@@ -67,6 +68,8 @@ export interface AppOptions {
   readonly bookCovers?: BookCovers;
   /** Shorter waits for download clients. */
   readonly timeouts?: Parameters<typeof createDownloadService>[0]["timeouts"];
+  readonly publicDir?: string;
+  readonly webPush?: WebPushTransportOptions;
 }
 
 export interface Page {
@@ -240,8 +243,8 @@ export async function bootLibraryApp(options: AppOptions = {}): Promise<LibraryA
 
   const requestSources = createRequestSources(registry.modules, context);
   const requests = createRequests({ db, settings, sources: requestSources });
-  connectMemberNotifications({ db, settings, logger, bus, requests, notifier });
-  const app = createApp({ db, logger, version: "0.1.0" });
+  connectMemberNotifications({ db, settings, logger, bus, requests, notifier, webPush: options.webPush });
+  const app = createApp({ db, logger, version: "0.1.0", publicDir: options.publicDir });
   if (options.auth === true) {
     await requireSignIn({ app, db, databasePath, logger, settings });
   }
@@ -263,6 +266,8 @@ export async function bootLibraryApp(options: AppOptions = {}): Promise<LibraryA
       requestSources,
       publish,
       notifier,
+      publicDir: options.publicDir,
+      webPush: options.webPush,
     }),
   );
   for (const manifest of registry.modules) {

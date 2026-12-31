@@ -68,6 +68,32 @@ describe("web_push_devices repository", () => {
     expect(devices.findDeviceById(updated.id)?.lastUsedAt).toBe("2026-01-02T00:00:00.000Z");
     expect(devices.findDeviceByEndpoint(updated.endpoint)?.id).toBe(updated.id);
 
+    // Same user refreshing keys/label keeps lastUsedAt; switching owner clears it.
+    const sameOwner = devices.upsertDevice({
+      userId: "u2",
+      endpoint: "https://push.example.net/device-1",
+      p256dh: SUBSCRIPTION_KEYS.p256dh,
+      auth: SUBSCRIPTION_KEYS.auth,
+      label: "Tablet Updated",
+    });
+    expect(sameOwner.lastUsedAt).toBe("2026-01-02T00:00:00.000Z");
+    const newOwner = devices.upsertDevice({
+      userId: "u1",
+      endpoint: "https://push.example.net/device-1",
+      p256dh: SUBSCRIPTION_KEYS.p256dh,
+      auth: SUBSCRIPTION_KEYS.auth,
+      label: "Reassigned",
+    });
+    expect(newOwner.lastUsedAt).toBeNull();
+    // Move back to u2 so deleting u1 cascades only u1's device.
+    devices.upsertDevice({
+      userId: "u2",
+      endpoint: "https://push.example.net/device-1",
+      p256dh: SUBSCRIPTION_KEYS.p256dh,
+      auth: SUBSCRIPTION_KEYS.auth,
+      label: "Back to u2",
+    });
+
     const second = devices.upsertDevice({
       userId: "u1",
       endpoint: "https://push.example.net/device-2",

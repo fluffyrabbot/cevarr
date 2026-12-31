@@ -73,7 +73,8 @@ export function createWebPushDeviceRepository(db: Database): WebPushDeviceReposi
            user_id = excluded.user_id,
            p256dh = excluded.p256dh,
            auth = excluded.auth,
-           label = excluded.label`,
+           label = excluded.label,
+           last_used_at = CASE WHEN user_id = excluded.user_id THEN last_used_at ELSE NULL END`,
       ).run(input.userId, input.endpoint, input.p256dh, input.auth, input.label ?? "", now);
       const saved = findDeviceByEndpoint(input.endpoint);
       if (saved === null) {

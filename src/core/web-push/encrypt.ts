@@ -4,6 +4,8 @@ import { p256PublicJwk, UNCOMPRESSED_P256_BYTES } from "./keys";
 /** RFC 8291 (`aes128gcm`) message encryption for Web Push using Web Crypto. */
 
 export const RECORD_SIZE = 4096;
+/** Leaves room for the 86-byte aes128gcm header, 1-byte delimiter, and 16-byte tag inside 4096 bytes. */
+export const SAFE_PAYLOAD_BYTES = 3900;
 const SALT_BYTES = 16;
 const AUTH_SECRET_BYTES = 16;
 const CEK_BYTES = 16;
